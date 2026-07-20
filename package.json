@@ -1,0 +1,14 @@
+{
+  "name": "headcase",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Headcase — jeu multijoueur navigateur de bluff/déduction/négociation en parties synchrones.",
+  "packageManager": "pnpm@9.15.9",
+  "scripts": {
+    "dev:server": "pnpm --filter @headcase/server dev",
+    "dev:client": "pnpm --filter @headcase/client dev"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}

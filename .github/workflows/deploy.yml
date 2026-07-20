@@ -1,0 +1,115 @@
+name: Build & Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  SERVER_IMAGE: ghcr.io/yaakoi/headcase-server
+  CLIENT_IMAGE: ghcr.io/yaakoi/headcase-client
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push server (Colyseus)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/server/Dockerfile
+          target: prod
+          push: true
+          tags: ${{ env.SERVER_IMAGE }}:latest,${{ env.SERVER_IMAGE }}:${{ github.sha }}
+
+      - name: Build and push client (Vite)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/client/Dockerfile
+          target: prod
+          build-args: |
+            VITE_WS_URL=${{ secrets.VITE_WS_URL }}
+          push: true
+          tags: ${{ env.CLIENT_IMAGE }}:latest,${{ env.CLIENT_IMAGE }}:${{ github.sha }}
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: debian
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+
+            echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            docker pull ${{ env.SERVER_IMAGE }}:latest
+            docker pull ${{ env.CLIENT_IMAGE }}:latest
+
+            mkdir -p /opt/headcase
+
+            cat > /opt/headcase/docker-compose.yml << 'COMPOSE'
+            services:
+              # Serveur Colyseus (WebSocket) — Traefik gère l'upgrade WS nativement
+              server:
+                image: ghcr.io/yaakoi/headcase-server:latest
+                container_name: headcase_server
+                restart: unless-stopped
+                environment:
+                  - NODE_ENV=production
+                  - PORT=2567
+                networks:
+                  - proxy
+                labels:
+                  - "traefik.enable=true"
+                  - "traefik.http.routers.headcase-api.rule=Host(`headcase-api.yaakoi.fr`)"
+                  - "traefik.http.routers.headcase-api.entrypoints=websecure"
+                  - "traefik.http.routers.headcase-api.tls.certresolver=le"
+                  - "traefik.http.services.headcase-api.loadbalancer.server.port=2567"
+
+              # Client statique (Vite build servi par nginx)
+              client:
+                image: ghcr.io/yaakoi/headcase-client:latest
+                container_name: headcase_client
+                restart: unless-stopped
+                networks:
+                  - proxy
+                labels:
+                  - "traefik.enable=true"
+                  - "traefik.http.routers.headcase-web.rule=Host(`headcase.yaakoi.fr`)"
+                  - "traefik.http.routers.headcase-web.entrypoints=websecure"
+                  - "traefik.http.routers.headcase-web.tls.certresolver=le"
+                  - "traefik.http.services.headcase-web.loadbalancer.server.port=80"
+                depends_on:
+                  - server
+
+            networks:
+              proxy:
+                external: true
+            COMPOSE
+
+            cd /opt/headcase
+            docker compose up -d --remove-orphans
+            docker image prune -f
+
+            echo "Deploy complete!"
